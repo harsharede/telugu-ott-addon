@@ -1,15 +1,17 @@
-// Builds a static Stremio / Nuvio addon listing Telugu films that recently started streaming in
-// India, newest first, with the app each one is on.
+// Builds a static Stremio / Nuvio addon listing every Telugu film streaming in India, newest
+// arrivals first, with the app each one is on. Paged 100 at a time (Stremio's "skip").
 //
 // Data: TMDB's "where to watch" (powered by JustWatch). Needs a TMDB API key (v3 key or v4 read
 // access token) in the TMDB_API_KEY environment variable, or in a .tmdb_key file next to this
-// folder. Writes the addon into docs/ (served by GitHub Pages).
+// folder. Writes the addon into docs/ (served by GitHub Pages). Film details are kept in
+// data/films.json between runs, so a daily run only looks up new films, recent arrivals (their
+// apps change most) and anything not checked for two weeks.
 //
 //   node scripts/build.mjs
 //
 // No dependencies; Node 18 or newer.
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -17,14 +19,15 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUT = join(ROOT, "docs");
 const REGION = "IN";
 const LANGUAGE = "te";
-const LOOKBACK_DAYS = 365;   // only films released in the last year
-const MAX_PAGES = 10;        // up to 200 candidates from TMDB
-const LIMIT = 100;           // films kept in the catalog
+const MAX_PAGES = 500;       // TMDB's own limit (10,000 films)
+const PAGE = 100;            // Stremio's page size
+const RECENT_DAYS = 60;      // re-check films that arrived on OTT this recently, every run
+const STALE_DAYS = 14;       // re-check everything else this often
 
 // Streaming apps to include, matched against TMDB's provider names for India.
 const APPS = [
   { name: "Netflix", match: /^netflix$/i },
-  { name: "Prime Video", match: /^amazon prime video$/i },
+  { name: "Prime Video", match: /^amazon prime video( with ads)?$/i },
   { name: "JioHotstar", match: /hotstar/i },
   { name: "Aha", match: /^aha( video)?$/i },
   { name: "ZEE5", match: /^zee5$/i },
@@ -69,7 +72,9 @@ async function mapLimit(items, n, fn) {
 
 const day = (d) => d.toISOString().slice(0, 10);
 const today = new Date();
-const since = new Date(today.getTime() - LOOKBACK_DAYS * 864e5);
+const daysAgo = (n) => day(new Date(today.getTime() - n * 864e5));
+const CACHE = join(ROOT, "data", "films.json");
+const cache = JSON.parse(await readFile(CACHE, "utf8").catch(() => "{}"));  // tmdb id -> {checked, film}
 
 // 1. Which TMDB provider ids are our apps in India?
 const { results: providers } = await tmdb("/watch/providers/movie", { watch_region: REGION });
@@ -82,7 +87,7 @@ console.log("Apps found:", [...new Set(appOf.values())].join(", "));
 const missing = APPS.filter((a) => ![...appOf.values()].includes(a.name)).map((a) => a.name);
 if (missing.length) console.log("Not in TMDB's India list:", missing.join(", "));
 
-// 2. Telugu films from the last year that are on one of those apps in India.
+// 2. Every Telugu film that is on one of those apps in India.
 const seen = new Set();
 const candidates = [];
 for (let page = 1; page <= MAX_PAGES; page++) {
@@ -91,7 +96,6 @@ for (let page = 1; page <= MAX_PAGES; page++) {
     watch_region: REGION,
     with_watch_providers: [...appOf.keys()].join("|"),
     with_watch_monetization_types: "flatrate",
-    "primary_release_date.gte": day(since),
     "primary_release_date.lte": day(today),
     sort_by: "primary_release_date.desc",
     include_adult: false,
@@ -103,7 +107,20 @@ for (let page = 1; page <= MAX_PAGES; page++) {
 console.log("Candidates:", candidates.length);
 
 // 3. Details: IMDb id (Nuvio and Stremio need it), apps, and the date it reached streaming.
-const films = (await mapLimit(candidates, 8, async (c) => {
+const needsCheck = (c) => {
+  const e = cache[c.id];
+  if (!e) return true;
+  if (e.checked < daysAgo(STALE_DAYS)) return true;
+  return Boolean(e.film && e.film.ottDate >= daysAgo(RECENT_DAYS));
+};
+const toCheck = candidates.filter(needsCheck);
+console.log("Looking up:", toCheck.length, "of", candidates.length);
+await mapLimit(toCheck, 8, async (c) => {
+  cache[c.id] = { checked: day(today), film: await details(c) };
+});
+const films = candidates.map((c) => cache[c.id]?.film).filter(Boolean);
+
+async function details(c) {
   const d = await tmdb(`/movie/${c.id}`, { append_to_response: "external_ids,watch/providers,release_dates" });
   const imdb = d.external_ids?.imdb_id;
   if (!imdb) return null;
@@ -131,12 +148,11 @@ const films = (await mapLimit(candidates, 8, async (c) => {
     ottDate,
     ottDateExact: Boolean(digital),
   };
-})).filter(Boolean);
+}
 
 films.sort((a, b) => (b.ottDate || "").localeCompare(a.ottDate || "") || a.name.localeCompare(b.name));
-const metas = films.slice(0, LIMIT);
-console.log("Films kept:", metas.length);
-for (const m of metas.slice(0, 15)) console.log(`  ${m.ottDate}${m.ottDateExact ? " " : "~"} ${m.ott.join("/").padEnd(14)} ${m.name}`);
+console.log("Films:", films.length);
+for (const m of films.slice(0, 15)) console.log(`  ${m.ottDate}${m.ottDateExact ? " " : "~"} ${m.ott.join("/").padEnd(14)} ${m.name}`);
 
 // 4. Write the addon.
 const manifest = {
@@ -144,22 +160,31 @@ const manifest = {
   version: "1.0." + today.toISOString().slice(0, 10).replaceAll("-", ""),
   name: "New Telugu on OTT",
   description:
-    "Telugu films that recently started streaming in India (Netflix, Prime Video, JioHotstar, Aha, ZEE5, Sun NXT, ETV Win, SonyLIV), newest first. Updated weekly. Streaming data from JustWatch via TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+    "Every Telugu film streaming in India on Netflix, Prime Video, JioHotstar, Aha, ZEE5, Sun NXT and SonyLIV, newest OTT arrivals first, with the app each one is on. Updated daily. Streaming data from JustWatch via TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+  logo: "https://harsharede.github.io/telugu-ott-addon/logo.png",
   resources: ["catalog"],
   types: ["movie"],
   idPrefixes: ["tt"],
-  catalogs: [{ type: "movie", id: "telugu-ott", name: "New Telugu on OTT" }],
+  catalogs: [{ type: "movie", id: "telugu-ott", name: "New Telugu on OTT", extra: [{ name: "skip", isRequired: false }] }],
   behaviorHints: { configurable: false },
 };
-await mkdir(join(OUT, "catalog", "movie"), { recursive: true });
 await writeFile(join(OUT, "manifest.json"), JSON.stringify(manifest, null, 1));
-await writeFile(join(OUT, "catalog", "movie", "telugu-ott.json"), JSON.stringify({ metas }));
+// First page at the plain catalog URL, then catalog/movie/telugu-ott/skip=100.json and so on.
+await rm(join(OUT, "catalog"), { recursive: true, force: true });
+await mkdir(join(OUT, "catalog", "movie", "telugu-ott"), { recursive: true });
+for (let skip = 0; skip === 0 || skip < films.length; skip += PAGE) {
+  const body = JSON.stringify({ metas: films.slice(skip, skip + PAGE) });
+  await writeFile(skip === 0 ? join(OUT, "catalog", "movie", "telugu-ott.json")
+    : join(OUT, "catalog", "movie", "telugu-ott", `skip=${skip}.json`), body);
+}
+await mkdir(dirname(CACHE), { recursive: true });
+await writeFile(CACHE, JSON.stringify(cache));
 await writeFile(join(OUT, ".nojekyll"), "");
 await writeFile(join(OUT, "index.html"),
   `<!doctype html><meta charset="utf-8"><title>New Telugu on OTT</title>
 <body style="font:16px system-ui;max-width:40em;margin:3em auto;padding:0 1em">
 <h1>New Telugu on OTT</h1><p>${manifest.description}</p>
 <p>Install in Stremio or Nuvio with this addon URL:</p>
-<p><code id="u"></code></p><p>Last updated ${day(today)}, ${metas.length} films.</p>
+<p><code id="u"></code></p><p>Last updated ${day(today)}, ${films.length} films.</p>
 <script>document.getElementById("u").textContent=location.href.replace(/[^/]*$/,"")+"manifest.json"</script>`);
 console.log("Written to", OUT);
