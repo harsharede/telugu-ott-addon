@@ -1,0 +1,25 @@
+{
+ "id": "community.telugu.ott.new",
+ "version": "1.0.20261212",
+ "name": "New Telugu on OTT",
+ "description": "Telugu films that recently started streaming in India (Netflix, Prime Video, JioHotstar, Aha, ZEE5, Sun NXT, ETV Win, SonyLIV), newest first. Updated weekly. Streaming data from JustWatch via TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+ "resources": [
+  "catalog"
+ ],
+ "types": [
+  "movie"
+ ],
+ "idPrefixes": [
+  "tt"
+ ],
+ "catalogs": [
+  {
+   "type": "movie",
+   "id": "telugu-ott",
+   "name": "New Telugu on OTT"
+  }
+ ],
+ "behaviorHints": {
+  "configurable": false
+ }
+}
